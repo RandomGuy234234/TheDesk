@@ -1186,6 +1186,11 @@
                     }
                 }
                 localStorage.setItem('desk_worldSave', JSON.stringify(worldSave));
+                
+                // If client, sync inventory change to host
+                if (!isHost && networkManager) {
+                    networkManager.syncInventoryToHost();
+                }
             } catch(e) { console.warn("Save state error:", e); }
         }
 
@@ -2663,7 +2668,6 @@
 
             takeDamage(amt) {
                 if (!isHost && networkManager && networkManager.peer) {
-                    // Send damage request to Host
                     networkManager.sendToHost({
                         type: 'damageCreature',
                         creatureId: this.id,
@@ -2937,6 +2941,7 @@
                 this.updateHeldItemMesh();
                 this.updateShieldMesh();
                 this.updatePlayerPerks();
+                saveGameToLocalStorage();
             }
 
             startShieldParry() {
@@ -3278,13 +3283,16 @@
                             }
                         }
 
+                        let toolTier = (activeItem && (activeItem.id === 'wolfPickaxe' || activeItem.id === 'pickaxe')) ? 1 : 0;
+
                         if (!isHost && networkManager && networkManager.peer) {
                             networkManager.sendToHost({
-                                type: 'harvestNode',
-                                nodeId: targetNode.id
+                                type: 'requestHarvest',
+                                nodeId: targetNode.id,
+                                toolTier: toolTier,
+                                playerId: networkManager.peer.id
                             });
                         } else {
-                            // Host or Singleplayer
                             harvestNodeLocally(targetNode.id);
                         }
                         return;
@@ -3605,6 +3613,7 @@
                 if (this.updateHeldItemMesh) this.updateHeldItemMesh();
                 if (this.updateShieldMesh) this.updateShieldMesh();
                 this.updatePlayerPerks();
+                saveGameToLocalStorage();
             }
         }
 
@@ -3684,6 +3693,7 @@
                     acc.hotbar[i].count += count; 
                     updateHUD(); 
                     if (player) { player.updateHeldItemMesh(); player.updateShieldMesh(); player.updatePlayerPerks(); }
+                    saveGameToLocalStorage();
                     return true;
                 }
             }
@@ -3692,17 +3702,18 @@
                     acc.hotbar[i] = { id: itemId, count }; 
                     updateHUD(); 
                     if (player) { player.updateHeldItemMesh(); player.updateShieldMesh(); player.updatePlayerPerks(); }
+                    saveGameToLocalStorage();
                     return true;
                 }
             }
             for(let i=0; i<24; i++) {
                 if (acc.backpack[i] && acc.backpack[i].id === itemId) {
-                    acc.backpack[i].count += count; updateInventoryUI(); return true;
+                    acc.backpack[i].count += count; updateInventoryUI(); saveGameToLocalStorage(); return true;
                 }
             }
             for(let i=0; i<24; i++) {
                 if (!acc.backpack[i]) {
-                    acc.backpack[i] = { id: itemId, count }; updateInventoryUI(); return true;
+                    acc.backpack[i] = { id: itemId, count }; updateInventoryUI(); saveGameToLocalStorage(); return true;
                 }
             }
             return false;
@@ -3726,6 +3737,7 @@
                         if(acc.hotbar[i].count === 0) acc.hotbar[i] = null;
                         updateHUD(); 
                         if (player) { player.updateHeldItemMesh(); player.updateShieldMesh(); player.updatePlayerPerks(); }
+                        saveGameToLocalStorage();
                         return;
                     } else {
                         rem -= acc.hotbar[i].count; acc.hotbar[i] = null;
@@ -3737,7 +3749,7 @@
                     if (acc.backpack[i].count >= rem) {
                         acc.backpack[i].count -= rem;
                         if(acc.backpack[i].count === 0) acc.backpack[i] = null;
-                        updateInventoryUI(); return;
+                        updateInventoryUI(); saveGameToLocalStorage(); return;
                     } else {
                         rem -= acc.backpack[i].count; acc.backpack[i] = null;
                     }
@@ -3746,6 +3758,7 @@
             updateInventoryUI(); 
             updateHUD();
             if (player) { player.updateHeldItemMesh(); player.updateShieldMesh(); player.updatePlayerPerks(); }
+            saveGameToLocalStorage();
         }
 
         function updateHUD() {
@@ -4014,6 +4027,7 @@
                 audio.craft();
                 updateInventoryUI();
                 if (player) player.updatePlayerPerks();
+                saveGameToLocalStorage();
             }
             updateCraftQueueUI();
         }
@@ -4693,6 +4707,7 @@
 
             let harvestQty = node.type === 'shockingDrop' ? 1 : 4;
             addItemToBackpack(node.type, harvestQty);
+            showError(`+${harvestQty} ${ITEMS[node.type] ? ITEMS[node.type].name : node.type}`);
         }
 
         // --- MULTIPLAYER & CHAT NETWORK MANAGER ---
@@ -4898,11 +4913,40 @@
                         if (enemy) {
                             enemy.takeDamage(data.damage);
                         }
-                    } else if (data.type === 'harvestNode') {
-                        const node = harvestNodes.find(n => n.id === data.nodeId);
-                        if (node) {
-                            harvestNodeLocally(data.nodeId);
-                            this.broadcastMessage({ type: 'harvestedNodeSync', nodeId: data.nodeId });
+                    } else if (data.type === 'requestHarvest') {
+                        const nodeId = data.nodeId;
+                        if (!worldSave.harvestedNodeIds) worldSave.harvestedNodeIds = [];
+                        if (!worldSave.harvestedNodeIds.includes(nodeId)) {
+                            worldSave.harvestedNodeIds.push(nodeId);
+                            saveGameToLocalStorage();
+
+                            const node = harvestNodes.find(n => n.id === nodeId);
+                            if (node) {
+                                deskGroup.remove(node.mesh);
+                                if (node.collider) solidColliders = solidColliders.filter(c => c !== node.collider);
+                                harvestNodes = harvestNodes.filter(n => n !== node);
+                            }
+
+                            this.broadcastMessage({ type: 'nodeRemoved', nodeId: nodeId });
+
+                            let harvestedType = nodeId.startsWith('drop_') ? 'shockingDrop' : 'paperclip';
+                            for (let n of harvestNodes) {
+                                if (n.id === nodeId) { harvestedType = n.type; break; }
+                            }
+                            let qty = harvestedType === 'shockingDrop' ? 1 : 4;
+                            let awardedItems = [{ id: harvestedType, count: qty }];
+
+                            try { conn.send({ type: 'grantItems', items: awardedItems }); } catch(e){}
+                        }
+                    } else if (data.type === 'syncInventory') {
+                        if (data.survivorToken) {
+                            if (!worldSave.accounts) worldSave.accounts = {};
+                            if (!worldSave.accounts[data.survivorToken]) {
+                                worldSave.accounts[data.survivorToken] = { displayName: data.displayName || 'Survivor' };
+                            }
+                            worldSave.accounts[data.survivorToken].hotbar = data.hotbar;
+                            worldSave.accounts[data.survivorToken].backpack = data.backpack;
+                            saveGameToLocalStorage();
                         }
                     }
                 });
@@ -4922,12 +4966,22 @@
                         this.updateRemotePlayer(data.peerId, data);
                     } else if (data.type === 'worldState') {
                         this.applyWorldStateSync(data);
-                    } else if (data.type === 'harvestedNodeSync') {
+                    } else if (data.type === 'nodeRemoved') {
                         const node = harvestNodes.find(n => n.id === data.nodeId);
                         if (node) {
                             deskGroup.remove(node.mesh);
                             if (node.collider) solidColliders = solidColliders.filter(c => c !== node.collider);
                             harvestNodes = harvestNodes.filter(n => n !== node);
+                        }
+                    } else if (data.type === 'grantItems') {
+                        if (data.items && data.items.length > 0) {
+                            audio.harvest();
+                            for (let it of data.items) {
+                                addItemToBackpack(it.id, it.count);
+                                showError(`+${it.count} ${ITEMS[it.id] ? ITEMS[it.id].name : it.id}`);
+                            }
+                            updateInventoryUI();
+                            updateHUD();
                         }
                     }
                 });
@@ -4960,6 +5014,18 @@
                 } else {
                     this.sendToHost(state);
                 }
+            }
+
+            syncInventoryToHost() {
+                if (isHost || !this.hostConn) return;
+                const acc = getAccountSave();
+                this.sendToHost({
+                    type: 'syncInventory',
+                    survivorToken: survivorToken,
+                    displayName: displayName,
+                    hotbar: acc.hotbar,
+                    backpack: acc.backpack
+                });
             }
 
             broadcastWorldState() {
@@ -4996,7 +5062,6 @@
                 if (isHost || !data.creatures) return;
 
                 const hostCreatureIds = data.creatures.map(c => c.id);
-                // Remove dead/missing creatures
                 for (let i = activeEnemies.length - 1; i >= 0; i--) {
                     let e = activeEnemies[i];
                     if (!hostCreatureIds.includes(e.id)) {
@@ -5010,7 +5075,6 @@
                     }
                 }
 
-                // Update or create creatures
                 for (let cData of data.creatures) {
                     let enemy = activeEnemies.find(e => e.id === cData.id);
                     if (!enemy) {
